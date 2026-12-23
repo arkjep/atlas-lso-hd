@@ -56,6 +56,7 @@ interface TaskSourceProvider {
   postCompletionReply: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser; message: string }) => Promise<unknown>;
   sendReply: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser; message: string; recipientEmail?: string }) => Promise<HelpdeskWriteResult>;
   addInternalNote: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser; message: string }) => Promise<HelpdeskWriteResult>;
+  setTicketStatus: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser; status: HelpdeskTicketStatus }) => Promise<HelpdeskStatusResult>;
   fetchAttachment: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser; messageId: string; attachmentId: string }) => Promise<{ attachment: SourceAttachment; data: Buffer }>;
   markComplete: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser; draft?: string; replyPosted: boolean }) => Promise<unknown>;
 }
@@ -68,6 +69,29 @@ interface HelpdeskWriteResult {
   conversationId: string;
   recipientEmail?: string;
   messageId?: string;
+}
+
+// Statuses offered by the Help Desk web app's status menu (conversations.updateConversationStatus).
+const ticketStatuses = ["active", "pending", "closed", "archived"] as const;
+type HelpdeskTicketStatus = typeof ticketStatuses[number];
+
+// Outcome of an agent-requested status change, verified by re-reading the conversation.
+interface HelpdeskStatusResult {
+  kind: "status";
+  status: "verified" | "uncertain";
+  conversationId: string;
+  requestedStatus: HelpdeskTicketStatus;
+  previousStatus?: string;
+  observedStatus?: string;
+  changed: boolean;
+}
+
+function ticketStatus(value: unknown): HelpdeskTicketStatus {
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (!(ticketStatuses as readonly string[]).includes(normalized)) {
+    throw new Error("The status must be one of: " + ticketStatuses.join(", ") + ". Nothing was changed.");
+  }
+  return normalized as HelpdeskTicketStatus;
 }
 
 const providerId = "lso-helpdesk";
@@ -495,6 +519,38 @@ async function writeConversationMessage(input: {
   return { ...base, status: "uncertain" };
 }
 
+async function readConversationStatus(conversationId: string, workspaceIdValue: string) {
+  return conversationStatus(asRecord((await getConversation(conversationId, workspaceIdValue)).conversation));
+}
+
+async function updateTicketStatus(ref: TaskSourceResolvedRef, requested: unknown): Promise<HelpdeskStatusResult> {
+  const status = ticketStatus(requested);
+  const workspaceIdValue = workspaceId({ ref });
+  const conversationId = ref.externalObjectId;
+  const previousStatus = await readConversationStatus(conversationId, workspaceIdValue);
+  const base = { kind: "status" as const, conversationId, requestedStatus: status, ...(previousStatus ? { previousStatus } : {}) };
+
+  if (previousStatus === status) {
+    return { ...base, status: "verified", observedStatus: previousStatus, changed: false };
+  }
+
+  try {
+    await trpcMutate("conversations.updateConversationStatus", { conversationId, workspaceId: workspaceIdValue, status });
+  } catch (error) {
+    // A definite 4xx rejection means nothing changed; anything else may have been applied.
+    const code = /returned (4\d\d)\b/.exec(error instanceof Error ? error.message : "")?.[1];
+    if (code) throw new Error("LST Help Desk rejected the status change (" + code + ").");
+  }
+
+  try {
+    const observedStatus = await readConversationStatus(conversationId, workspaceIdValue);
+    if (observedStatus === status) return { ...base, status: "verified", observedStatus, changed: true };
+    return { ...base, status: "uncertain", ...(observedStatus ? { observedStatus } : {}), changed: true };
+  } catch {
+    return { ...base, status: "uncertain", changed: true };
+  }
+}
+
 const provider: TaskSourceProvider = {
   id: providerId,
   name: "LSO Helpdesk",
@@ -596,12 +652,16 @@ const provider: TaskSourceProvider = {
     return writeConversationMessage({ ref, kind: "note", message });
   },
 
+  async setTicketStatus({ ref, status }) {
+    return updateTicketStatus(ref, status);
+  },
+
   async markComplete({ ref }) {
-    return trpcMutate("conversations.updateConversationStatus", {
-      conversationId: ref.externalObjectId,
-      workspaceId: workspaceId({ ref }),
-      status: completeStatus
-    });
+    const result = await updateTicketStatus(ref, completeStatus);
+    if (result.status !== "verified") {
+      throw new Error("LST Help Desk did not confirm the ticket was closed.");
+    }
+    return result;
   }
 };
 
