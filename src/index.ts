@@ -54,8 +54,20 @@ interface TaskSourceProvider {
   resolveUrl: (input: { url: string; task?: AtlasTask | null; user?: AtlasUser }) => Promise<TaskSourceResolvedRef | null>;
   fetchThread: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser }) => Promise<TaskSourceThread | null>;
   postCompletionReply: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser; message: string }) => Promise<unknown>;
+  sendReply: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser; message: string; recipientEmail?: string }) => Promise<HelpdeskWriteResult>;
+  addInternalNote: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser; message: string }) => Promise<HelpdeskWriteResult>;
   fetchAttachment: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser; messageId: string; attachmentId: string }) => Promise<{ attachment: SourceAttachment; data: Buffer }>;
   markComplete: (input: { ref: TaskSourceResolvedRef; task: AtlasTask; user: AtlasUser; draft?: string; replyPosted: boolean }) => Promise<unknown>;
+}
+
+// Outcome of an agent-requested Help Desk write. `uncertain` means the write may have
+// reached Help Desk but could not be confirmed; callers must not retry it blindly.
+interface HelpdeskWriteResult {
+  kind: "reply" | "note";
+  status: "verified" | "uncertain";
+  conversationId: string;
+  recipientEmail?: string;
+  messageId?: string;
 }
 
 const providerId = "lso-helpdesk";
@@ -391,6 +403,98 @@ function replyHtml(message: string) {
   return `<p>${escaped.replace(/\n{2,}/g, "</p><p>").replace(/\n/g, "<br />")}</p>`;
 }
 
+
+const maxWriteChars = 20_000;
+
+function writeText(message: string) {
+  const text = message.trim();
+  if (!text) throw new Error("The Help Desk message text is empty.");
+  if (text.length > maxWriteChars) throw new Error(`The Help Desk message text is longer than ${maxWriteChars} characters.`);
+  return text;
+}
+
+function normalizedText(value: string | undefined) {
+  return (value ?? "").replace(/\s+/g, " ").trim();
+}
+
+function messageIds(payload: ConversationPayload) {
+  return new Set(arrayValue(payload.messages).map(asRecord).map(record => idString(record._id) ?? idString(record.id) ?? ""));
+}
+
+// Finds a message created by this write: a new id, the expected NOTE/non-NOTE type, and the same text.
+function findWrittenMessage(payload: ConversationPayload, before: Set<string>, kind: "reply" | "note", text: string) {
+  return arrayValue(payload.messages).map(asRecord).find(record => {
+    const id = idString(record._id) ?? idString(record.id) ?? "";
+    const isNote = stringValue(record.type) === "NOTE";
+    return id && !before.has(id) && (kind === "note") === isNote && normalizedText(messageText(record)) === normalizedText(text);
+  });
+}
+
+async function writeConversationMessage(input: {
+  ref: TaskSourceResolvedRef;
+  kind: "reply" | "note";
+  message: string;
+  recipientEmail?: string;
+}): Promise<HelpdeskWriteResult> {
+  const text = writeText(input.message);
+  const workspaceIdValue = workspaceId({ ref: input.ref });
+  const conversationId = input.ref.externalObjectId;
+  const payload = await getConversation(conversationId, workspaceIdValue);
+  const contact = asRecord(payload.contact);
+  const contactId = idString(contact._id) ?? idString(contact.id);
+  if (!contactId) throw new Error("No Help Desk contact is available for this conversation.");
+  const currentUser = await getCurrentUser();
+  if (!currentUser.uid) throw new Error("No LSO helpdesk user UID is available. Set LSO_HD_AGENT_UID.");
+
+  // Same conversations.sendMessage contract as the Help Desk web composer:
+  // type EMAIL sends to the contact; type NOTE is an internal note and carries no email.
+  const body: Record<string, unknown> = {
+    workspaceId: workspaceIdValue,
+    conversationId,
+    contactId,
+    text,
+    type: input.kind === "note" ? "NOTE" : "EMAIL",
+    sentByUserId: currentUser.uid,
+    sentByUserName: currentUser.name
+  };
+  let recipientEmail: string | undefined;
+
+  if (input.kind === "reply") {
+    recipientEmail = env("LSO_HD_REPLY_TO_EMAIL") || contactEmails(contact)[0];
+    if (!recipientEmail) throw new Error("No contact email is available for this conversation.");
+    const expected = input.recipientEmail?.trim().toLowerCase();
+    if (expected && expected !== recipientEmail.toLowerCase()) {
+      throw new Error("The requested recipient does not match this ticket's contact email. Nothing was sent.");
+    }
+    body.email = recipientEmail;
+    body.html = replyHtml(text);
+  } else if (input.recipientEmail) {
+    throw new Error("Internal notes do not take a recipient. Nothing was posted.");
+  } else {
+    body.html = replyHtml(text);
+  }
+
+  const before = messageIds(payload);
+  const base = { kind: input.kind, conversationId, ...(recipientEmail ? { recipientEmail } : {}) };
+
+  try {
+    await trpcMutate("conversations.sendMessage", body);
+  } catch (error) {
+    // A definite 4xx rejection means nothing was written; anything else may have been delivered.
+    const status = /returned (4\d\d)\b/.exec(error instanceof Error ? error.message : "")?.[1];
+    if (status) throw new Error(`LST Help Desk rejected the ${input.kind === "note" ? "internal note" : "reply"} (${status}).`);
+    return { ...base, status: "uncertain" };
+  }
+
+  try {
+    const written = findWrittenMessage(await getConversation(conversationId, workspaceIdValue), before, input.kind, text);
+    if (written) return { ...base, status: "verified", messageId: idString(written._id) ?? idString(written.id) };
+  } catch {
+    // fall through to uncertain
+  }
+  return { ...base, status: "uncertain" };
+}
+
 const provider: TaskSourceProvider = {
   id: providerId,
   name: "LSO Helpdesk",
@@ -482,6 +586,14 @@ const provider: TaskSourceProvider = {
     }
 
     return trpcMutate("conversations.sendMessage", input);
+  },
+
+  async sendReply({ ref, message, recipientEmail }) {
+    return writeConversationMessage({ ref, kind: "reply", message, recipientEmail });
+  },
+
+  async addInternalNote({ ref, message }) {
+    return writeConversationMessage({ ref, kind: "note", message });
   },
 
   async markComplete({ ref }) {
