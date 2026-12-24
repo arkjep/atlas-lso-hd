@@ -84,7 +84,7 @@ The helpdesk login form calls the passcode a code, but the API expects it as `pa
 
 ## Attachments
 
-Thread messages include URL-free `attachments` descriptors (id, name, MIME type, byte size and optional content ID), including messages with no text. `fetchAttachment({ ref, task, user, messageId, attachmentId })` re-fetches the authorized HelpDesk conversation and resolves only an attachment belonging to that message. Internal notes remain excluded unless explicitly configured.
+Thread messages include URL-free `attachments` descriptors (id, name, MIME type, byte size and optional content ID), including messages with no text. `fetchAttachment({ ref, task, user, messageId, attachmentId })` re-fetches the authorized HelpDesk conversation and resolves only an attachment belonging to that message. Internal notes (`type: "NOTE"`) and their attachments are included by default, marked `internal: true`, `visibility: "internal"`, `type: "NOTE"`, and with text prefixed `[INTERNAL STAFF NOTE ...]`; never quote them to students. Set `LSO_HD_INCLUDE_INTERNAL_NOTES=false` to exclude them. Thread reads report `includeInternalNotes` and `omittedInternalNoteCount`.
 
 Downloads use HelpDesk's existing presign redirect endpoint, then the exact configured LST attachment storage hostname. They do not forward HelpDesk credentials, expose signed URLs, or save bytes. Limits: 20 descriptors per message, 10 MiB per file, 30 seconds per download, one controlled HTTPS redirect, matching MIME/size and PNG/JPEG/PDF signatures where applicable. Download errors omit upstream response bodies and URLs.
 

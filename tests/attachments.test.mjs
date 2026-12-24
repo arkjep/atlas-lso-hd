@@ -54,10 +54,10 @@ test("provider retains attachment-only messages and authorizes message membershi
  try {
   const {provider}=await import("../dist/index.js");
   const ref={provider:provider.id,externalObjectType:"conversation",externalObjectId:"conversation-a",metadata:{workspaceId:"LST"}};
-  const thread=await provider.fetchThread({ref});assert.equal(thread.messages.length,1);assert.equal(thread.messages[0].text,"");assert.equal(thread.messages[0].attachments.length,1);
+  const thread=await provider.fetchThread({ref});assert.equal(thread.messages.length,2);assert.equal(thread.messages[1].internal,true);assert.equal(thread.messages[1].attachments.length,1);assert.equal(thread.messages[0].text,"");assert.equal(thread.messages[0].attachments.length,1);
   await assert.rejects(provider.fetchAttachment({ref,messageId:"other-conversation-message",attachmentId:"attachment-1"}),/not found in conversation/);
-  await assert.rejects(provider.fetchAttachment({ref,messageId:"note",attachmentId:"attachment-1"}),/not found in conversation/);
+  await assert.rejects(provider.fetchAttachment({ref,messageId:"note",attachmentId:"attachment-1"}),error=>!/not found in conversation/.test(error.message));
   await assert.rejects(provider.fetchAttachment({ref:{...ref,provider:"other"},messageId:"message-a",attachmentId:"attachment-1"}),/Invalid/);
-  assert.equal(requestsCount,3);
+  assert.equal(requestsCount,4);
  } finally { globalThis.fetch=original; }
 });

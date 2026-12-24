@@ -36,12 +36,19 @@ interface TaskSourceThreadMessage {
   date?: string;
   link?: string;
   outgoing?: boolean;
+  // Set on staff-only internal notes so readers never mistake them for customer-visible messages.
+  internal?: boolean;
+  visibility?: "internal";
+  type?: string;
 }
 
 interface TaskSourceThread {
   title?: string;
   messages: TaskSourceThreadMessage[];
   raw?: unknown;
+  // Whether staff-only internal notes are part of `messages`, and how many were left out.
+  includeInternalNotes?: boolean;
+  omittedInternalNoteCount?: number;
 }
 
 interface TaskSourceProvider {
@@ -386,15 +393,28 @@ function messageText(message: Record<string, unknown>) {
     ?? (messageHtml(message) ? stripHtml(messageHtml(message) ?? "") : undefined);
 }
 
+const internalNoteLabel = "[INTERNAL STAFF NOTE - not visible to the student; never quote to students]";
+
+// Internal notes are included by default; set LSO_HD_INCLUDE_INTERNAL_NOTES=false to exclude them.
+function includeInternalNotes() {
+  return env("LSO_HD_INCLUDE_INTERNAL_NOTES", "true").toLowerCase() !== "false";
+}
+
+function isInternalNote(record: Record<string, unknown>) {
+  return stringValue(record.type) === "NOTE";
+}
+
 function conversationMessages(payload: ConversationPayload) {
   const contact = asRecord(payload.contact);
-  const includeInternalNotes = env("LSO_HD_INCLUDE_INTERNAL_NOTES", "false").toLowerCase() === "true";
+  const includeNotes = includeInternalNotes();
+  let omittedInternalNoteCount = 0;
 
-  return arrayValue(payload.messages).map((message, index): TaskSourceThreadMessage | null => {
+  const messages = arrayValue(payload.messages).map((message, index): TaskSourceThreadMessage | null => {
     const record = asRecord(message);
-    const type = stringValue(record.type);
+    const note = isInternalNote(record);
 
-    if (type === "NOTE" && !includeInternalNotes) {
+    if (note && !includeNotes) {
+      omittedInternalNoteCount += 1;
       return null;
     }
 
@@ -406,16 +426,22 @@ function conversationMessages(payload: ConversationPayload) {
       return null;
     }
 
+    const body = text ?? (note && html ? stripHtml(html) : "");
+
     return {
       id: idString(record._id) ?? idString(record.id) ?? String(index + 1),
       sender: messageSender(record, contact),
-      text: text ?? "",
+      text: note ? `${internalNoteLabel}${body ? " " + body : ""}` : text ?? "",
       attachments,
       html,
       date: stringValue(record.createdAt) ?? stringValue(record.created_at) ?? stringValue(record.date),
-      outgoing: Boolean(record.sentByUserId || record.outgoing)
+      outgoing: Boolean(record.sentByUserId || record.outgoing),
+      ...(note ? { internal: true, visibility: "internal" as const, type: "NOTE" } : {}),
+      ...(!note && stringValue(record.type) ? { type: stringValue(record.type) } : {})
     };
   }).filter((message): message is TaskSourceThreadMessage => Boolean(message));
+
+  return { messages, includeInternalNotes: includeNotes, omittedInternalNoteCount };
 }
 
 function replyHtml(message: string) {
@@ -592,9 +618,13 @@ const provider: TaskSourceProvider = {
     const payload = await getConversation(ref.externalObjectId, workspaceIdValue);
     const conversation = asRecord(payload.conversation);
 
+    const thread = conversationMessages(payload);
+
     return {
       title: conversationTitle(conversation) ?? ref.externalTitle,
-      messages: conversationMessages(payload),
+      messages: thread.messages,
+      includeInternalNotes: thread.includeInternalNotes,
+      omittedInternalNoteCount: thread.omittedInternalNoteCount,
       raw: payload
     };
   },
@@ -604,7 +634,7 @@ const provider: TaskSourceProvider = {
     const payload = await getConversation(ref.externalObjectId, workspaceId({ ref }));
     const message = arrayValue(payload.messages).map(asRecord).find(record =>
       (idString(record._id) ?? idString(record.id)) === messageId &&
-      (record.type !== "NOTE" || env("LSO_HD_INCLUDE_INTERNAL_NOTES", "false").toLowerCase() === "true"));
+      (record.type !== "NOTE" || includeInternalNotes()));
     if (!message) throw new Error("Attachment message not found in conversation");
     return retrieveAttachment(message, attachmentId);
   },
